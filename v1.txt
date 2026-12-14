@@ -1,20 +1,1488 @@
-Milestone	What we'll implement	    Completion criteria
-V0	        Dataset reader + tokenizer	Correctly parse and tokenize      passages
-V0.1	    Inverted index	            Correct term-to-document postings
-V0.2	    Query processor	            Retrieve candidates from posting lists
-V0.3	    BM25	                    Relevant results ranked above irrelevant ones
-V0.4	    MRR evaluator	            Correct MRR@10 against dev qrels
-V0.5	    Full corpus index	        Index all 8.84M passages
-V1	        Optimization	            Measure latency, throughput and memory
+GOSEARCH V1
+A FROM-SCRATCH BM25 INFORMATION RETRIEVAL ENGINE IN GO
+=====================================================
+
+Purpose of this document
+------------------------
+This is the main learning and engineering reference for GoSearch V1. It explains what the project does, what data it uses, how passages become searchable, how queries are processed, how BM25 ranks results, how the index is stored, and how we evaluate quality and performance.
+
+The goal is not merely to have code that runs. The goal is to understand every important data structure, algorithm, file format, metric, and engineering decision well enough to explain the project on a whiteboard or in an interview.
+
+The implementation is based on the first-hour ideas from the search-engine lecture: tokenization, inverted indexing, term statistics, ranking, BM25, MS MARCO, and MRR@10. We added disk-backed segmented indexing as an engineering adaptation so that the full collection can be indexed on a laptop with limited memory.
+
+The roadmap labels V0, V0.1, etc. below are learning milestones. The repository's initial complete release can be tagged v1.0.0 after documentation and validation are finished.
 
 
-Tokenizer : 
+0. PROJECT AT A GLANCE
+======================
+
+GoSearch is a lexical information-retrieval engine written in Go. It indexes the MS MARCO Passage Ranking collection and retrieves passages for text queries using an inverted index and BM25 ranking.
+
+One-sentence description:
+
+    GoSearch reads text passages, tokenizes them, builds an inverted index,
+    retrieves passages that contain query terms, ranks candidates with BM25,
+    returns the top K passages, and measures ranking quality with MRR@10.
+
+What it is:
+- A text search / information-retrieval engine.
+- A from-scratch implementation of tokenization, inverted indexing, and BM25 scoring.
+- Evaluated with MS MARCO queries and relevance judgments.
+- Able to build a disk-backed index split into segments.
+
+What it is not:
+- It is not a web crawler or a web search engine that crawls the internet.
+- It is not a semantic/vector search engine.
+- It does not understand meaning like a large language model.
+- It does not use embeddings, a neural reranker, Elasticsearch, OpenSearch, or another search engine to perform the core retrieval and ranking.
+- It is not yet a production search service with HTTP APIs, concurrent load testing, crash recovery, or distributed replication.
+
+The current retrieval method is lexical: query terms are matched against terms found in passages. BM25 estimates relevance from term frequency, document frequency, and document length.
+
+
+1. COMPLETE SYSTEM MAP
+======================
+
+There are two main pipelines: OFFLINE INDEXING and ONLINE SEARCH.
+
+OFFLINE INDEXING (prepare the collection before users search)
+
+    MS MARCO collection.tsv
+             |
+             v
+       Dataset Reader
+             |
+             v
+          Tokenizer
+             |
+             v
+     Count term frequency (TF)
+             |
+             v
+       Build inverted index
+             |
+             +---- Document Frequency (DF)
+             +---- Document lengths
+             +---- Total token count
+             |
+             v
+      Segment Builder
+             |
+             v
+       Binary segment files
+             |
+             v
+          Manifest
+
+ONLINE SEARCH (answer a user's query)
+
+       User query, e.g. "go fast"
+             |
+             v
+       Query Tokenizer
+             |
+             v
+       Deduplicate query terms
+             |
+             v
+       Look up terms in each segment dictionary
+             |
+             v
+       Read posting lists
+             |
+             v
+       Collect candidate documents (union)
+             |
+             v
+       Calculate BM25 contributions using GLOBAL statistics
+             |
+             v
+       Keep best K candidates in a min-heap
+             |
+             v
+       Read original text for the selected documents
+             |
+             v
+       Return ranked passages
+
+EVALUATION (check whether the ranking is good)
+
+       MS MARCO dev queries
+             |
+             v
+       GoSearch returns top 10 passage IDs
+             |
+             v
+       Compare returned IDs with qrels (human judgments)
+             |
+             v
+       Find first relevant result for each query
+             |
+             v
+       Reciprocal Rank = 1 / rank
+             |
+             v
+       Average over evaluated queries = MRR@10
+
+PERFORMANCE MEASUREMENT (check whether the implementation is efficient)
+
+    Indexing time, documents/second, index size, Go heap, peak RSS,
+    query latency (mean/P50/P95), and queries per second (QPS).
+
+IMPORTANT DISTINCTION:
+- Indexing is an offline operation. It prepares the searchable structure.
+- Searching is an online operation. It uses the prepared structure to answer queries.
+- MRR measures ranking quality. Latency and throughput measure speed. They are different things.
+
+
+2. ROADMAP AND MILESTONES
+=========================
+
+Milestone | What we implement                  | Completion criteria
+----------|-------------------------------------|-----------------------------------------------
+V0        | Dataset reader + tokenizer          | Correctly parse and tokenize passages
+V0.1      | Inverted index                       | Correct term-to-document postings
+V0.2      | Query processor                      | Retrieve candidates from posting lists
+V0.3      | BM25                                 | Relevant results can be ranked by score
+V0.4      | MRR evaluator                        | Correct MRR@10 against dev qrels
+V0.5      | Full corpus index                    | Index all 8.84M passages
+V1        | Optimization / benchmarking          | Measure latency, throughput, and memory
+
+The milestones build on one another. The final GoSearch V1 release contains these baseline capabilities. The segmented binary storage was added to make full-corpus indexing practical within the available laptop memory; it is an implementation extension, not a requirement for understanding the basic inverted index or BM25 mathematics.
+
+
+3. THE DATA: WHAT EXACTLY ARE WE SEARCHING?
+===========================================
+
+Dataset: MS MARCO Passage Ranking.
+
+For this project, the searchable collection contains 8,841,823 passages. A passage is one unit of text with an ID. We often use the word "document" in code to mean one MS MARCO passage. In this project, document and passage refer to the same searchable record.
+
+The three important files are:
+
+A. collection.tsv
+-----------------
+This is the corpus: the content we want to search.
+
+Each line contains:
+    passage_id<TAB>passage_text
+
+Example (illustrative format):
+    0<TAB>The Manhattan Project and its atomic bomb helped bring an end to World War II.
+    1<TAB>Another passage about science and history.
+
+The first field is the original MS MARCO passage ID. The second field is the passage text.
+
+Our actual collection has 8,841,823 records. It was downloaded as collection.tar.gz (about 988 MB in our environment) and extracted into collection.tsv (about 2.9 GB).
+
+B. queries.dev.tsv
+------------------
+This contains evaluation queries. Each line contains:
+    query_id<TAB>query_text
+
+Example:
+    1102432<TAB>what is the manhattan project
+
+A query is a search request that the engine must answer.
+
+C. qrels.dev.tsv
+----------------
+This contains human relevance judgments for query/passage pairs. It is the answer key used by our evaluator.
+
+The format is the standard four-column TREC-style format:
+    query_id    iteration    passage_id    relevance_grade
+
+Example:
+    1102432  0  2026790  1
+    1102431  0  7066866  1
+    1102431  0  7066867  1
+
+Interpretation of the first example:
+- Query ID: 1102432
+- Iteration: 0
+- Passage ID: 2026790
+- Relevance grade: 1
+
+A query may have more than one relevant passage. The evaluator treats positive relevance grades as relevant; grade 0 is not relevant.
+
+Think of the files like this:
+- collection.tsv = the library of passages we search.
+- queries.dev.tsv = questions people asked.
+- qrels.dev.tsv = the human-provided answer key that tells us which passages are relevant to each question.
+
+The qrels file does not contain the search engine's predictions. It contains judgments used to evaluate predictions.
+
+IMPORTANT IDs:
+- External ID: the original passage ID from MS MARCO, stored as a string in our Document.ExternalID.
+- Internal ID: a numeric ID assigned by our index, starting from zero.
+- We return the external passage ID in search results because qrels uses the original MS MARCO passage IDs.
+
+
+4. TOKENIZATION
+===============
+
+File: internal/tokenizer/tokenizer.go
+
+A tokenizer converts raw text into a sequence of normalized tokens. In our simple V1 tokenizer:
+- Convert text to lowercase.
+- Split on characters that are not Unicode letters or digits.
+- Preserve numbers.
+- Do not remove stop words.
+- Do not apply stemming or lemmatization.
+
+Example:
 
 Input:
-"How does a Search Engine work? Search engines use indexes!"
+    "How does a Search Engine work? Search engines use indexes!"
 
 Output:
-["how", "does", "a", "search", "engine", "work",
- "search", "engines", "use", "indexes"]
+    ["how", "does", "a", "search", "engine", "work",
+     "search", "engines", "use", "indexes"]
 
- 
+More examples:
+
+    "Hello, World!"      -> ["hello", "world"]
+    "search-engine"      -> ["search", "engine"]
+    "BM25"               -> ["bm25"]
+    "k1=1.2"              -> ["k1", "1", "2"]
+    "What's happening?"  -> ["what", "s", "happening"]
+
+A token is a normalized unit produced by the tokenizer. In our implementation, tokens are strings.
+
+Why lowercase?
+Without lowercasing, "Go", "GO", and "go" could be treated as three different terms. Lowercasing makes them the same term.
+
+Why split punctuation?
+We generally want "search-engine" to produce the two terms "search" and "engine", not a single token containing a hyphen.
+
+Why don't we remove stop words?
+This is a simple baseline. Removing words such as "the", "is", or "a" changes indexing and query behavior. We keep them initially so that the first implementation is easier to reason about and reproduce. Stop-word removal can be a future experiment measured against MRR.
+
+Why no stemming?
+"connect", "connected", and "connecting" remain different tokens in our current tokenizer. Stemming could normalize related forms, but it is not implemented in V1.
+
+What the tokenizer does NOT do:
+- It does not decide which document is relevant.
+- It does not calculate BM25.
+- It does not know what a word means.
+- It does not correct spelling.
+
+The tokenizer only makes the text consistent so that the indexer and query processor can use the same tokenization rules.
+
+
+5. TERM FREQUENCY (TF)
+======================
+
+TF means Term Frequency.
+
+Definition:
+    TF(term, document) = number of occurrences of that term in that document.
+
+Example:
+    D0: "go go go fast"
+    D1: "go is simple"
+
+For term "go":
+    TF(go, D0) = 3
+    TF(go, D1) = 1
+
+For term "fast":
+    TF(fast, D0) = 1
+    TF(fast, D1) = 0
+
+TF is local to one document. It answers:
+    "How many times does this term occur in this particular passage?"
+
+During indexing, we tokenize one document and count its terms:
+
+    termFreq := make(map[string]uint32)
+    for _, token := range tokens {
+        termFreq[token]++
+    }
+
+The result is a per-document frequency map. The indexer creates one posting for each unique term in that document, storing the document ID and its TF.
+
+
+6. DOCUMENT FREQUENCY (DF)
+===========================
+
+DF means Document Frequency.
+
+Definition:
+    DF(term) = number of distinct documents that contain that term.
+
+Use this collection:
+    D0: "go go fast"
+    D1: "go is simple"
+    D2: "search is fast"
+
+TF and DF table:
+
+Term     TF in D0   TF in D1   TF in D2   DF
+------   --------   --------   --------   --
+go          2          1          0        2
+is          0          1          1        2
+fast        1          0          1        2
+simple      0          1          0        1
+search      0          0          1        1
+
+For "go":
+- Total number of occurrences in all documents = 3.
+- Number of documents containing the term = 2.
+- Therefore, DF(go) = 2, not 3.
+
+Another simple comparison:
+- TF asks: How many times did I use this word in this one essay?
+- DF asks: In how many different essays does this word appear?
+
+Why does DF increase only once per document?
+We first build a termFreq map for one document. It contains each unique term once, with its TF. Then for each unique term we append one posting and increment DF once. If "go" appears ten times in D0, D0 contributes one document to DF(go), not ten.
+
+In our index, each term's posting list has one posting per document containing that term. Therefore, the number of postings for a term in a segment is the term's DF within that segment.
+
+
+7. THE INVERTED INDEX AND POSTING LISTS
+=======================================
+
+File: internal/index/index.go
+
+An inverted index maps a term to the documents containing that term.
+
+A forward representation would look like:
+    D0 -> go, go, fast
+    D1 -> go, is, simple
+    D2 -> search, is, fast
+
+An inverted representation reverses the relationship:
+    go     -> D0, D1
+    fast   -> D0, D2
+    is     -> D1, D2
+    simple -> D1
+    search -> D2
+
+Why is it called inverted?
+Because instead of asking "Which terms are in this document?", the search engine can ask "Which documents contain this term?". Queries arrive as terms, so the inverted direction is useful for retrieval.
+
+Our posting structure is:
+
+    type Posting struct {
+        DocID uint32
+        TF    uint32
+    }
+
+A posting is one record saying:
+- This document contains the term.
+- The term occurs TF times in this document.
+
+For the example above:
+
+    go -> [(DocID: 0, TF: 2), (DocID: 1, TF: 1)]
+    fast -> [(DocID: 0, TF: 1), (DocID: 2, TF: 1)]
+
+A posting list is all postings for one term. The entire map from terms to posting lists is the inverted index.
+
+Important distinction:
+- Posting = one term/document record.
+- Posting list = all records for a particular term.
+- Inverted index = the complete term-to-posting-list structure.
+
+The in-memory Index also stores:
+- Postings: term -> []Posting.
+- DocFreq: term -> number of documents containing the term.
+- DocLengths: internal document ID -> token count.
+- Documents: internal document ID -> original passage metadata and text.
+- NumDocs: number of indexed documents.
+- TotalDocLen: total number of tokens across indexed documents.
+- AvgDocLen: average number of tokens per document.
+
+Posting lists are in ascending DocID order because documents are processed sequentially. This makes binary search possible when finding a document's TF inside a posting list.
+
+Why use an inverted index instead of scanning every document?
+Imagine 8.8 million passages. If every query scanned every passage and every word, even a simple query would inspect huge amounts of unrelated text. With an inverted index, the term dictionary points directly to posting lists for query terms. The engine examines documents that contain at least one query term instead of scanning all passage text.
+
+The inverted index does not itself rank documents. It finds which documents contain terms and provides statistics needed by the ranker.
+
+
+8. DOCUMENT LENGTH AND COLLECTION STATISTICS
+=============================================
+
+Document length is the number of tokens in a document after tokenization.
+
+Example:
+    D0: "go go fast"       -> length 3
+    D1: "go is simple"     -> length 3
+    D2: "search is fast"   -> length 3
+
+Then:
+    DocLengths = [3, 3, 3]
+    TotalDocLen = 3 + 3 + 3 = 9
+    NumDocs = 3
+    AvgDocLen = TotalDocLen / NumDocs = 3
+
+Formula:
+    AvgDL = sum(document lengths) / number of documents
+
+For our full MS MARCO collection:
+    Number of documents = 8,841,823
+    Total tokens         = 513,803,071
+    Average length       = 58.11 tokens/document (approximately)
+
+Why store document length?
+A term appearing once in a three-word passage may be more significant than the same term appearing once in a very long passage. BM25 uses document length compared with the collection average to normalize the term-frequency contribution.
+
+
+9. QUERY PROCESSING AND CANDIDATE RETRIEVAL
+===========================================
+
+File: internal/search/search.go and internal/search/segmented.go
+
+A query is tokenized using the same tokenizer as the documents.
+
+Example query:
+    "go fast"
+
+Tokens:
+    ["go", "fast"]
+
+The query processor removes duplicate query terms in the current implementation. For example:
+    "go go fast" -> ["go", "fast"]
+
+Why use the same tokenizer?
+If documents are indexed with lowercase tokens but queries are not normalized the same way, a query for "Go" might fail to find documents indexed under "go". The same normalization rules must be used at indexing time and query time.
+
+Candidate retrieval looks up each query term's posting list.
+
+Using the three-document example:
+    go   -> D0, D1
+    fast -> D0, D2
+
+Our current strategy is UNION:
+    Candidates = {D0, D1, D2}
+
+UNION means a document is a candidate if it contains at least one query term.
+
+Why not INTERSECTION?
+If we required every query term, only D0 would be retained. D1 contains "go" and D2 contains "fast". Either may still be useful for a query. Requiring every term would discard them before ranking. Our current V1 uses union-based candidate retrieval.
+
+Candidate retrieval is not the same as final ranking:
+- Retrieval says which documents are worth scoring.
+- Ranking says how those candidates should be ordered.
+
+During query processing, we temporarily group matched terms by document. Conceptually:
+    D0 -> [go, fast]
+    D1 -> [go]
+    D2 -> [fast]
+
+The in-memory implementation uses a map of document IDs to matched terms. The segmented implementation accumulates a score contribution for each global document ID while reading posting lists.
+
+
+10. WHY WE NEED A RANKER
+========================
+
+Candidate retrieval may return thousands or millions of documents. We need to decide which ones are most relevant and place the best passages first.
+
+A naive ranker could count how many query terms matched or simply sum term frequencies. That is a useful starting idea, but it has limitations:
+
+1. Common words occur in many documents and are not always very informative.
+2. Repeating a word many times should not increase the score without limit.
+3. Document length should be taken into account.
+
+BM25 combines these ideas into a practical lexical ranking function.
+
+A BM25 score is a numerical relevance score, not a probability. A score of 10 does not mean a 10% or 100% chance of relevance. Scores are useful for comparing candidates for the same query under the same scoring configuration.
+
+
+11. IDF: INVERSE DOCUMENT FREQUENCY
+===================================
+
+IDF estimates how informative a term is based on how many documents contain it.
+
+Intuition:
+- If almost every document contains a word, that word is not very useful for distinguishing documents.
+- If relatively few documents contain a word, it may help identify more specific documents.
+
+Example:
+    Total documents N = 100
+    DF(the) = 90
+    DF(database) = 10
+    DF(rareword) = 2
+
+"the" is common, so it receives a lower IDF. "rareword" is rare, so it receives a higher IDF.
+
+The BM25 IDF variant used in our scorer is:
+
+    IDF(t) = ln(1 + (N - DF(t) + 0.5) / (DF(t) + 0.5))
+
+Where:
+- N is the number of documents in the collection being searched.
+- DF(t) is the number of documents containing term t.
+- ln is the natural logarithm.
+
+Worked example:
+    N = 3
+    DF(go) = 2
+
+    IDF(go) = ln(1 + (3 - 2 + 0.5) / (2 + 0.5))
+            = ln(1 + 1.5 / 2.5)
+            = ln(1.6)
+            approximately 0.470004
+
+Why logarithm?
+A raw ratio such as N/DF can become extremely large for very rare terms. The logarithm compresses the range so that rare terms receive more weight without the raw ratio growing as aggressively. The logarithm does not detect typos. A rare misspelling can still receive a high IDF; spelling correction is a separate feature.
+
+IDF is one part of BM25. It is not the whole ranking algorithm.
+
+
+12. TF SATURATION: DIMINISHING RETURNS
+======================================
+
+A simple frequency ranker might reward a document five times as much if the query term occurs five times. That can over-reward repeated words or keyword stuffing.
+
+BM25 uses term-frequency saturation: more occurrences increase the score, but each additional occurrence gives a smaller benefit.
+
+For the simplified case where document length equals average document length, BM25's TF component with k1 = 1.2 is:
+
+    TF = 1    -> 1.000
+    TF = 2    -> 1.375
+    TF = 3    -> 1.571
+    TF = 5    -> 1.774
+    TF = 10   -> 1.964
+    TF = 100  -> 2.176 (approximately)
+
+TF increases from 1 to 100, but the score contribution does not increase 100 times. This is diminishing returns.
+
+The k1 parameter controls how quickly the benefit of additional term occurrences saturates. Our default is k1 = 1.2.
+
+
+13. DOCUMENT LENGTH NORMALIZATION
+=================================
+
+Compare two passages:
+    D0: "database"
+    D1: "database is a system used for storing and managing structured information efficiently"
+
+Both contain the term "database" once, but their lengths are different.
+
+BM25 uses the ratio:
+    document length / average document length
+
+The length normalization expression is:
+    1 - b + b * (document_length / average_document_length)
+
+Our default parameter is:
+    b = 0.75
+
+Interpretation:
+- If document length equals average length, the expression is 1.
+- If document length is longer than average, the expression becomes larger and reduces the TF contribution.
+- If document length is shorter than average, the expression becomes smaller and increases the TF contribution.
+
+This is a normalization mechanism. It does not mean that short documents are always more relevant. It adjusts for document length when comparing term occurrences.
+
+
+14. BM25: THE COMPLETE RANKING FORMULA
+======================================
+
+Our implementation combines IDF, TF saturation, and document length normalization.
+
+For a query q and document d:
+
+    BM25(q, d) = sum over query terms t of:
+
+        IDF(t) * [ TF(t,d) * (k1 + 1) ]
+                / [ TF(t,d) + k1 * (1 - b + b * |d| / AvgDL) ]
+
+Definitions:
+- q: query.
+- d: candidate document/passage.
+- t: one unique query term.
+- TF(t,d): number of occurrences of t in d.
+- DF(t): number of documents containing t.
+- N: total number of documents.
+- |d|: number of tokens in d.
+- AvgDL: average number of tokens per document in the collection.
+- k1: TF saturation parameter; our default is 1.2.
+- b: document length normalization parameter; our default is 0.75.
+
+Why sum over query terms?
+A document can match multiple query terms. BM25 calculates one contribution per unique query term and adds those contributions to produce the document's total score.
+
+COMPLETE SMALL EXAMPLE
+
+Collection:
+    D0: "go go fast"
+    D1: "go is simple"
+    D2: "search is fast"
+
+Query:
+    "go fast"
+
+Statistics:
+    N = 3
+    AvgDL = 3
+    DF(go) = 2
+    DF(fast) = 2
+    IDF(go) = IDF(fast) = ln(1.6) = approximately 0.470004
+
+All three documents have length 3, so the length normalization expression is 1.
+
+For D0:
+    TF(go,D0) = 2; TF component = 1.375
+    TF(fast,D0) = 1; TF component = 1.000
+
+    Score(D0) = 0.470004 * 1.375 + 0.470004 * 1.000
+              = approximately 1.116259
+
+For D1:
+    TF(go,D1) = 1; TF(fast,D1) = 0
+    Score(D1) = approximately 0.470004
+
+For D2:
+    TF(go,D2) = 0; TF(fast,D2) = 1
+    Score(D2) = approximately 0.470004
+
+Ranking:
+    D0 > D1 = D2
+
+D0 ranks first because it contains both query terms and has TF(go) = 2. D1 and D2 match one term each and have equal scores in this example. Our implementation breaks equal-score ties by lower document ID.
+
+Important: the BM25 score is not a probability. It is a ranking score.
+
+
+15. TOP-K AND THE MIN-HEAP
+==========================
+
+After scoring candidates, the user usually wants only a small number of results, for example the top 10.
+
+K means the number of results requested:
+- K = 5 means return the best 5.
+- K = 10 means return the best 10.
+- K = 20 means return the best 20.
+
+Suppose the candidate scores are:
+    10, 5, 8, 12, 3, 15
+
+If K = 3, the final results should be:
+    15, 12, 10
+
+A naive approach would sort every candidate and then take the first K. Our search code uses a bounded min-heap:
+1. Add candidates until the heap contains K results.
+2. The smallest score in the heap is at the root.
+3. For every new candidate, compare its score with the root.
+4. If the new candidate is better, remove the root and insert the new candidate.
+5. At the end, sort only the retained K results in descending score order.
+
+For C candidates and K results:
+- Sorting all candidates costs O(C log C).
+- Maintaining a heap of size K costs O(C log K), followed by sorting K results.
+
+A heap helps select Top-K efficiently. It does not reduce the number of candidates we currently score. Our current segmented search still reads and scores all postings for each query term.
+
+After ranking, we retrieve original passage text for the selected documents using their document offsets and docs.bin.
+
+
+16. WHY THE INDEX USES SEGMENTS
+===============================
+
+Our first in-memory index stored all postings, document metadata, and passage texts in Go maps and slices. This was simple and useful for learning, but scaling it to 8.84 million passages would require too much RAM for the memory exposed to our WSL environment.
+
+We therefore implemented segmented indexing as an engineering extension.
+
+A segment is a smaller independently stored part of the full index. Our configured segment size is 100,000 passages.
+
+For 8,841,823 passages:
+- 88 full segments contain 100,000 passages each.
+- The final segment contains 41,823 passages.
+- Total segments = 89.
+
+A segment has local document IDs. The manifest and metadata store its base global document ID.
+
+Example:
+    Segment 0: base ID 0; local ID 10 -> global ID 10.
+    Segment 1: base ID 100000; local ID 15 -> global ID 100015.
+
+Formula:
+    global_doc_id = segment_base_doc_id + local_doc_id
+
+Why local IDs?
+Each segment can store compact local IDs beginning at zero. The base ID makes each segment's IDs unique in the full collection.
+
+The manifest records the list of segments and collection-wide statistics. At search time, the engine opens each segment and searches its posting lists.
+
+
+17. THE BINARY SEGMENT FILES
+============================
+
+Each segment directory contains:
+
+    meta.json
+    terms.bin
+    postings.bin
+    docs.bin
+    doc_offsets.bin
+    doc_lengths.bin
+
+A. meta.json
+------------
+Stores segment metadata:
+- Format version.
+- Base global document ID.
+- Number of documents in the segment.
+- Total token count in the segment.
+
+B. terms.bin
+------------
+Stores the term dictionary. For each term it stores:
+- Term length.
+- Term bytes.
+- Posting-list byte offset in postings.bin.
+- Number of postings for that term.
+
+The file begins with the format magic bytes "GOSTERM1" and a term count. The magic value helps the reader detect an unexpected or incompatible file.
+
+C. postings.bin
+---------------
+Stores fixed-width postings. In our current format, each posting contains:
+- DocID: uint32 = 4 bytes.
+- TF: uint32 = 4 bytes.
+
+Total:
+    4 + 4 = 8 bytes per posting.
+
+The values are written in little-endian byte order. Posting lists are sorted by local DocID.
+
+Why 8 bytes?
+It is a simple fixed-width representation. uint32 can represent values from 0 to 4,294,967,295. It comfortably supports our document IDs and term frequencies, and makes reading/writing straightforward. It is not the most compressed representation.
+
+Could we use 5 bytes?
+Potentially. With 100,000 documents per segment, a local DocID fits into 3 bytes (24 bits can represent 0 to 16,777,215). If we verify that every TF fits into uint16, TF could use 2 bytes. That would make a 3-byte DocID plus 2-byte TF = 5 bytes. This would reduce the posting payload by 37.5% compared with 8 bytes. But it requires changing and versioning the binary format and validating the TF range. It is not implemented in V1.
+
+A more advanced option is delta encoding and variable-byte or other integer compression. Since posting DocIDs are sorted, instead of storing 100, 105, 110, 120, we can store 100, 5, 5, 10. Small gaps can take fewer bytes. This is a future compression experiment, not part of the current format.
+
+D. docs.bin
+-----------
+Stores original passage records so the engine can return text after ranking. Each record contains:
+- External passage ID length (uint32).
+- Text length (uint32).
+- External passage ID bytes.
+- Text bytes.
+
+E. doc_offsets.bin
+------------------
+Stores a uint64 byte offset for each local document ID. It allows the reader to jump to a document's record inside docs.bin without scanning previous documents.
+
+F. doc_lengths.bin
+------------------
+Stores one uint32 token count per local document. BM25 needs document lengths for normalization.
+
+G. manifest.json (at the index root)
+-------------------------------------
+Stores:
+- Manifest version.
+- Total number of documents in the full index.
+- Total token count in the full index.
+- Segment names.
+- Each segment's base global document ID, document count, and token count.
+
+Why do we need a manifest?
+It is the catalogue of the index. The search engine reads it to discover which segment directories exist and how their IDs and statistics fit together.
+
+Why is the index larger than the original collection?
+The source collection mainly contains passage IDs and text. The search index stores the text plus additional structures: term dictionaries, posting lists, term frequencies, document lengths, document offsets, metadata, and manifests. The extra storage is the cost of making the collection searchable without scanning every passage from scratch.
+
+Implementation detail:
+When a segment opens, our reader loads the term dictionary into a Go map and the document-length array into memory. Posting lists and passage contents are read from their files when requested. So this is disk-backed indexing, not a completely memory-free or memory-mapped index.
+
+
+18. GLOBAL STATISTICS ACROSS SEGMENTS
+=====================================
+
+BM25 must use statistics for the entire collection, not statistics from only one segment.
+
+Suppose:
+    Segment 0: DF(go) = 100
+    Segment 1: DF(go) = 150
+    Segment 2: DF(go) = 200
+
+Then:
+    Global DF(go) = 100 + 150 + 200 = 450
+
+The number of documents N must also be global. Average document length must be global:
+    Global AvgDL = total tokens across all segments / total documents
+
+Our full-corpus manifest reports:
+    N = 8,841,823
+    TotalDocLen = 513,803,071
+    AvgDL = approximately 58.11
+
+Why does this matter?
+If we calculated IDF separately for each segment, the same term could receive a different IDF depending on which segment a passage belongs to. That would make scores inconsistent. We sum per-segment document frequencies to obtain global DF and score every candidate using global N and global AvgDL.
+
+
+19. MRR@10: HOW WE EVALUATE RANKING QUALITY
+===========================================
+
+MRR means Mean Reciprocal Rank.
+MRR@10 means Mean Reciprocal Rank at rank 10.
+
+Break down the name:
+- Rank = the position of a result in the ranked list.
+- Reciprocal rank = 1 divided by the rank of the first relevant result.
+- Mean = average across the evaluated queries.
+- @10 = only inspect the first 10 results.
+
+For one query:
+    RR = 1 / rank_of_first_relevant_result
+
+Examples:
+    Relevant at rank 1  -> RR = 1.000
+    Relevant at rank 2  -> RR = 0.500
+    Relevant at rank 3  -> RR = 0.333...
+    Relevant at rank 5  -> RR = 0.200
+    Relevant at rank 10 -> RR = 0.100
+    No relevant result in top 10 -> RR = 0
+
+Five-query example:
+
+Query | First relevant rank | Reciprocal rank
+------|---------------------|----------------
+Q1    | 1                   | 1.000
+Q2    | 2                   | 0.500
+Q3    | 5                   | 0.200
+Q4    | Not in top 10       | 0
+Q5    | Not in top 10       | 0
+
+    MRR@10 = (1.000 + 0.500 + 0.200 + 0 + 0) / 5
+            = 0.34
+
+Important: MRR averages over queries, not over individual documents. For each query, only the first relevant result in the top 10 contributes. If a query has multiple relevant passages, the first one encountered in the ranked list determines that query's reciprocal rank.
+
+How our evaluator works:
+1. Load qrels into a mapping of query ID to relevant external passage IDs.
+2. Run each judged query through GoSearch.
+3. Get the ranked top K external passage IDs.
+4. Inspect the first 10 results.
+5. Compare each returned external passage ID with the query's relevant set in qrels.
+6. When the first relevant passage is found at zero-based array index i, add 1/(i+1).
+7. If none is found in the first 10, add zero.
+8. Divide the sum by the number of judged queries included in this evaluation.
+
+Why compare external IDs?
+Qrels contains original MS MARCO passage IDs. Internal IDs are assigned by our own index and are not the identifiers in the answer key. We must compare the original ExternalID returned by search with the passage IDs in qrels.
+
+Queries with results is not the same as queries with relevant results.
+For example, a query can return 10 passages, but if none of those passage IDs are in its qrels relevant set, that query's reciprocal rank is zero. The report's "Queries with results" field only indicates that candidate passages were returned.
+
+What does a high MRR mean?
+A higher MRR means the first relevant passage tends to appear earlier in the ranked list. MRR is a ranking-quality measure, not a speed measure and not a percentage of correct documents.
+
+
+20. OUR EVALUATION SCOPE AND IMPORTANT CAVEATS
+==============================================
+
+There are two separate limitations to keep clear:
+
+A. Corpus coverage
+------------------
+The 250K experiment searched only the first 250,000 passages of the 8,841,823-passage collection. Relevant passages outside that prefix could not be retrieved. That result is only a partial-corpus diagnostic result.
+
+The full index contains all 8,841,823 passages, so the full-index evaluation has complete corpus coverage for this dataset.
+
+B. Query sample coverage
+------------------------
+The first full-corpus evaluation processed only 100 judged queries. The evaluator walks through queries in file order and selects judged queries until the query limit is reached. This is a small, non-random sample. It is useful as a smoke test and baseline measurement, but it is not the official full-dev-set result.
+
+The evaluator loaded 101,093 query records from queries.dev.tsv and 55,578 distinct judged query IDs from qrels.dev.tsv in the reported run. It evaluated the first 100 judged queries selected in file order.
+
+To evaluate the complete judged development set, run the evaluator with query-limit 0 after confirming the runtime and resource requirements. The resulting run should report the number of judged queries actually evaluated.
+
+The 100-query full-corpus MRR must always be labelled:
+    Full corpus, 100 judged queries (file-order sample), MRR@10 = 0.187341.
+
+Do not call this the official full-dev MRR.
+
+
+21. PERFORMANCE BENCHMARKING: QUALITY VS SPEED
+==============================================
+
+A search engine has at least two kinds of success:
+
+1. Quality: does it find relevant passages and rank them near the top?
+2. Performance: how much time, memory, CPU, and disk does it need?
+
+MRR@10 measures ranking quality.
+Latency, throughput, memory, and index size measure performance.
+
+A. Indexing time
+----------------
+How long did it take to read, tokenize, build segments, and write the index?
+
+B. Indexing throughput
+----------------------
+How many documents were indexed per second?
+
+    Throughput = number_of_documents / indexing_time_seconds
+
+For the full collection:
+    Documents = 8,841,823
+    Application indexing time = 149.634 seconds (2m 29.63s)
+
+    Throughput = 8,841,823 / 149.634
+               = approximately 59,090 documents/second
+
+C. Query latency
+----------------
+Latency is the time taken to answer one query.
+The evaluator records each search duration.
+
+D. Mean latency
+---------------
+Mean latency is the sum of measured query times divided by the number of evaluated queries.
+
+E. P50 latency
+--------------
+P50 is the 50th percentile. Approximately half of the observed query times are at or below this value. It is a measure of typical latency.
+
+F. P95 latency
+--------------
+P95 is the 95th percentile. Approximately 95% of observed query times are at or below this value; the slowest 5% take longer. It helps show the slower tail of the latency distribution.
+
+G. Queries per second (QPS)
+---------------------------
+For our sequential evaluator:
+    QPS = number_of_queries / total_search_time_seconds
+
+This is the rate observed by this sequential benchmark. It is not a multi-user concurrent server-load test.
+
+H. Index size
+-------------
+The disk space used by the generated index directory. Our full index occupied approximately 5.9 GB.
+
+I. Go HeapAlloc
+---------------
+The number of bytes currently allocated on the Go heap at the time the program reads runtime memory statistics. This is not the peak memory used during the whole run.
+
+J. Go TotalAlloc
+----------------
+The cumulative number of bytes allocated on the Go heap since the process started. It includes temporary allocations that may later be garbage-collected. It is not the amount of memory simultaneously held in RAM.
+
+K. RSS (Resident Set Size)
+--------------------------
+The process memory resident in physical memory. The Maximum resident set size from /usr/bin/time -v is the peak RSS reported for the process. It is useful for understanding peak process memory pressure.
+
+Never mix up:
+- Current HeapAlloc: currently allocated Go heap.
+- TotalAlloc: cumulative allocations over the process lifetime.
+- Maximum RSS: peak resident process memory.
+
+
+22. ACTUAL BENCHMARK RESULTS FROM THIS PROJECT
+==============================================
+
+These are measurements actually reported by the project runs. They are not theoretical estimates.
+
+A. In-memory index: 25,000 passages
+-----------------------------------
+Documents indexed:       25,000
+Vocabulary size:         52,706
+Total tokens:            1,374,191
+Average document length: 54.97
+Application indexing time: 255.396 ms
+Throughput:              97,887 documents/second
+Current HeapAlloc:       36.80 MB
+TotalAlloc:              187.69 MB
+Maximum RSS:             57,676 KB (approximately 56.3 MiB)
+
+B. In-memory index: 250,000 passages
+------------------------------------
+Documents indexed:       250,000
+Vocabulary size:         186,521
+Total tokens:            14,190,393
+Average document length: 56.76
+Application indexing time: 3.083 seconds
+Throughput:              81,100 documents/second
+Current HeapAlloc:       254.07 MB
+TotalAlloc:              1,922.21 MB
+Maximum RSS:             460,892 KB (approximately 450.1 MiB)
+
+C. Segmented index: 250,000 passages, segment size 100,000
+-----------------------------------------------------------
+Documents indexed:       250,000
+Segments created:        3
+Total tokens:            14,190,393
+Average document length: 56.76
+Application indexing time: 3.575 seconds
+Throughput:              69,938 documents/second
+Current HeapAlloc after indexing: 0.49 MB
+TotalAlloc:              2,113.30 MB
+Maximum RSS:             224,668 KB (approximately 219.4 MiB)
+Index directory size:    approximately 168 MB
+
+D. Full segmented index: all 8,841,823 passages
+------------------------------------------------
+Documents indexed:       8,841,823
+Segments created:        89
+Total tokens:            513,803,071
+Average document length: 58.11
+Application indexing time: 2m 29.634s
+Application throughput: 59,089.67 documents/second
+Current HeapAlloc after indexing: 0.54 MB
+TotalAlloc:              76,511.71 MB
+Maximum RSS:             250,500 KB (approximately 244.6 MiB)
+Index directory size:    approximately 5.9 GB
+
+The operating system's /usr/bin/time wall-clock time for the full run was 2m 34.95s. This differs from the application's internal indexing timer because /usr/bin/time measures the complete process lifetime, including startup and shutdown overhead.
+
+E. Search evaluation: 250K corpus, first 50 judged queries
+----------------------------------------------------------
+Queries evaluated:       50
+Queries with results:    50
+MRR@10:                  0.006667
+Mean latency:            29.005 ms
+P50 latency:             25.486 ms
+P95 latency:             52.871 ms
+Sequential QPS:          34.48
+Maximum RSS:             129,200 KB (approximately 126.2 MiB)
+
+F. Search evaluation: 250K corpus, first 100 judged queries
+-----------------------------------------------------------
+Queries evaluated:       100
+Queries with results:    100
+MRR@10:                  0.003333
+Mean latency:            21.528 ms
+P50 latency:             19.966 ms
+P95 latency:             40.922 ms
+Sequential QPS:          46.45
+
+G. Search evaluation: full 8.84M corpus, first 100 judged queries
+------------------------------------------------------------------
+Queries evaluated:       100
+Queries with results:    100
+MRR@10:                  0.187341
+Mean latency:            2.802 seconds
+P50 latency:             2.533 seconds
+P95 latency:             5.520 seconds
+Sequential QPS:          0.36
+
+Interpretation of the 250K vs full-corpus results:
+- The same evaluator configuration selected the first 100 judged queries in file order.
+- The 250K corpus did not contain many relevant passages that existed later in the full collection.
+- The full corpus made many more relevant passages available, so MRR increased from 0.003333 to 0.187341 for this 100-query sample.
+- The full corpus also increased posting-list sizes and the amount of work per query, so latency rose substantially.
+- This is evidence that corpus coverage affects retrieval quality and that exhaustive posting processing affects latency.
+- It is not proof that the full engine has official MS MARCO quality; only 100 judged queries were evaluated.
+
+The 50-query and 100-query 250K MRR values should not be directly compared as if they were the same sample size. The reported 100-query result is the fairer comparison to the full-corpus 100-query result.
+
+
+23. CURRENT IMPLEMENTATION LIMITATIONS
+======================================
+
+It is important to know what the engine does not yet do. These are limitations, not hidden successes.
+
+1. Lexical matching only
+   The engine matches normalized terms. It does not understand synonyms or meaning. A passage can be relevant but use different words from the query and therefore not be retrieved.
+
+2. No stemming or lemmatization
+   "connect", "connected", and "connecting" are separate tokens.
+
+3. No spelling correction or fuzzy matching
+   A typo is treated as a different term.
+
+4. Union candidate retrieval
+   A document with at least one query term becomes a candidate. This can create many candidates for common terms.
+
+5. Exhaustive posting-list processing
+   The segmented search currently reads the posting list for each query term and scores every matching posting. It does not yet use WAND, Block-Max WAND, MaxScore, or other pruning algorithms.
+
+6. Candidate map memory
+   Search accumulates matching documents in a map before selecting Top-K. For common terms in a large collection, the candidate map can become large.
+
+7. Fixed-width postings
+   Each posting uses 8 bytes: uint32 DocID plus uint32 TF. Compression has not been implemented.
+
+8. Not memory-mapped
+   The segment reader loads term dictionaries and document lengths into memory. It reads posting data and passage text from files on demand. It does not use memory mapping.
+
+9. Sequential benchmark only
+   The evaluator runs queries sequentially. We have not measured concurrent users, server throughput, or tail latency under a real load generator.
+
+10. Small query sample for reported full-corpus MRR
+    The full-corpus score 0.187341 is for 100 judged queries selected in file order, not the complete dev set.
+
+11. No crash-resume or production recovery
+    The builder writes segments and updates a manifest, but a full production-grade crash-recovery and resumable indexing workflow has not been implemented.
+
+12. No HTTP API or user interface
+    The current interface is command-line based.
+
+These are reasonable boundaries for a learning-oriented V1. Later versions can address them one at a time, with a benchmark before and after each change.
+
+
+24. IMPORTANT DESIGN DECISIONS AND WHY
+======================================
+
+Why Go?
+Go provides simple concurrency primitives, efficient compiled binaries, a good standard library, and explicit control over data structures and I/O. The project uses Go to implement the retrieval pipeline directly rather than delegating its core logic to an external search engine.
+
+Why an inverted index?
+It maps terms directly to documents and avoids scanning all passage text for each query.
+
+Why store TF in postings?
+BM25 needs to know how many times each query term occurs in a candidate document.
+
+Why maintain DF?
+IDF depends on how many documents contain each term. DF lets the scorer estimate how informative a term is.
+
+Why maintain document length?
+BM25 normalizes term frequency based on the document's length relative to the collection average.
+
+Why deduplicate query terms?
+Our current implementation scores each unique query term once. Deduplication prevents repeated query tokens from adding the same term contribution repeatedly.
+
+Why use UNION candidate retrieval?
+It does not discard a passage merely because it lacks one of the query terms. Ranking decides which candidates score highest.
+
+Why use BM25?
+It combines term importance (IDF), term frequency with diminishing returns, and document-length normalization.
+
+Why use a min-heap?
+We need only the best K results. A bounded heap avoids sorting every candidate when K is small compared with the candidate count.
+
+Why use segments?
+A single in-memory index for the full collection would put too much pressure on the available memory. Segments let us build smaller indexes, write them to disk, release the in-memory structures, and continue.
+
+Why preserve external passage IDs?
+The MS MARCO qrels file uses original passage IDs. Evaluation must compare the engine's returned external IDs against those judgments.
+
+Why keep the simple fixed-width posting format in V1?
+It is easy to understand, debug, and validate. Compression can be introduced later as a separate measured change.
+
+
+25. HOW TO RUN THE PROJECT
+==========================
+
+Run commands from the project root:
+
+    cd ~/projects/search-engine
+
+Run all tests:
+
+    go test ./...
+
+Build the basic in-memory indexer:
+
+    go build -o bin/indexer ./cmd/indexer
+
+Run a small 25K in-memory indexing experiment:
+
+    /usr/bin/time -v ./bin/indexer \
+        -collection data/raw/msmarco/collection.tsv \
+        -limit 25000
+
+Build the segmented indexer:
+
+    go build -o bin/segment-indexer ./cmd/segment-indexer
+
+Build the full corpus with 100K documents per segment:
+
+    /usr/bin/time -v ./bin/segment-indexer \
+        -collection data/raw/msmarco/collection.tsv \
+        -output data/index/msmarco-full-v1 \
+        -limit 0 \
+        -segment-size 100000
+
+Inspect the manifest:
+
+    cat data/index/msmarco-full-v1/manifest.json
+
+Measure disk usage:
+
+    du -sh data/index/msmarco-full-v1
+
+Build the search CLI:
+
+    go build -o bin/searcher ./cmd/search
+
+Search the full index:
+
+    ./bin/searcher \
+        -index data/index/msmarco-full-v1 \
+        -query "manhattan project atomic bomb" \
+        -k 10
+
+Build the evaluator:
+
+    go build -o bin/evaluate ./cmd/evaluate
+
+Evaluate the first 100 judged queries against the full corpus:
+
+    ./bin/evaluate \
+        -index data/index/msmarco-full-v1 \
+        -queries data/raw/msmarco/queries.dev.tsv \
+        -qrels data/raw/msmarco/qrels.dev.tsv \
+        -k 10 \
+        -query-limit 100 \
+        -run-output data/runs/full-dev-100.run
+
+Evaluate all judged dev queries (this may take a long time with the current exhaustive search implementation):
+
+    ./bin/evaluate \
+        -index data/index/msmarco-full-v1 \
+        -queries data/raw/msmarco/queries.dev.tsv \
+        -qrels data/raw/msmarco/qrels.dev.tsv \
+        -k 10 \
+        -query-limit 0 \
+        -run-output data/runs/full-dev.run
+
+The generated dataset, binaries, indexes, and run files should not be committed to GitHub. Keep the source code, tests, README, and this reference document in the repository. Add ignore rules for data/raw, data/index, data/runs, and bin.
+
+
+26. PROJECT DIRECTORY MAP
+=========================
+
+The source-code layout is:
+
+    search-engine/
+    |
+    +-- cmd/
+    |   +-- indexer/           Basic in-memory indexing command
+    |   +-- segment-indexer/   Disk-backed segmented indexing command
+    |   +-- search/            Search command-line interface
+    |   +-- evaluate/          MS MARCO evaluation command
+    |
+    +-- internal/
+    |   +-- dataset/           Reads MS MARCO passages, queries, and qrels
+    |   +-- tokenizer/         Converts text into normalized tokens
+    |   +-- index/             In-memory inverted index and postings
+    |   +-- scorer/            BM25 scoring
+    |   +-- search/            Candidate retrieval, Top-K, segmented search
+    |   +-- segment/           Binary segment writer, reader, and builder
+    |   +-- evaluation/        MRR calculation
+    |
+    +-- data/
+    |   +-- raw/msmarco/       Downloaded source dataset (not committed)
+    |   +-- index/             Generated indexes (not committed)
+    |   +-- runs/              Evaluation run output (not committed)
+    |
+    +-- bin/                  Compiled commands (not committed)
+    +-- go.mod
+    +-- README.md
+    +-- v1.txt                This project reference
+
+Package responsibilities:
+- dataset: understands the external TSV files and parses records.
+- tokenizer: converts input text into normalized tokens.
+- index: builds and stores term-to-posting relationships in memory.
+- scorer: computes BM25 term contributions and document scores.
+- search: tokenizes a query, retrieves candidates, scores them, and returns Top-K.
+- segment: writes and reads disk-backed index segments and the manifest.
+- evaluation: calculates MRR@K from qrels and ranked run output.
+- cmd: command-line entry points that connect the packages.
+
+
+27. HOW TO EXPLAIN GOSEARCH IN AN INTERVIEW
+===========================================
+
+Short explanation:
+
+    I built a BM25-based information-retrieval engine from scratch in Go
+    using the MS MARCO Passage Ranking dataset. It tokenizes passages,
+    builds an inverted index with term frequencies and document frequencies,
+    retrieves candidate passages from posting lists, ranks them with BM25,
+    and evaluates ranking quality using MRR@10. I added disk-backed
+    segmented indexing to process the full 8.84-million-passage collection
+    within my laptop's memory constraints.
+
+Longer explanation:
+
+    The offline pipeline streams the MS MARCO collection and tokenizes each
+    passage. For every unique term in a passage, it stores a posting with
+    the internal document ID and term frequency. It also tracks document
+    frequency, document length, total token count, and average document
+    length. The in-memory index is flushed into binary segments of 100,000
+    passages, and a manifest records the segment ranges and global
+    collection statistics.
+
+    At query time, the engine tokenizes the query, deduplicates terms,
+    looks up each term's posting list across the segments, and forms the
+    candidate set. It calculates BM25 using global document frequency,
+    global document count, and global average document length. A bounded
+    min-heap retains the best K results. The original passage text is read
+    from disk only for the final results.
+
+    For evaluation, the engine searches MS MARCO dev queries and compares
+    returned external passage IDs with the human relevance judgments in
+    qrels. It calculates reciprocal rank for the first relevant result in
+    the top 10 and averages this across the evaluated queries. I also
+    measured indexing throughput, index size, memory, and search latency.
+
+Actual measured project result:
+
+    8,841,823 passages indexed
+    89 segments
+    513,803,071 tokens
+    5.9 GB on-disk index
+    2m 29.63s application indexing time
+    59,089.67 documents/second
+    250,500 KB maximum RSS
+    MRR@10 = 0.187341 on the first 100 judged dev queries in file order
+    Mean search latency = 2.802 seconds for that 100-query run
+
+Always qualify the MRR result as a 100-query sample. Do not describe it as the official full-dev-set MRR.
+
+
+28. QUESTIONS YOU SHOULD BE ABLE TO ANSWER
+=========================================
+
+DATA AND INDEXING
+-----------------
+Q: What is a corpus?
+A: The complete collection of passages/documents that the search engine indexes and searches.
+
+Q: What is one document in GoSearch?
+A: One MS MARCO passage record. The code calls it a Document, but the dataset unit is a passage.
+
+Q: What does the tokenizer do?
+A: It lowercases text and splits it into tokens using non-letter/non-digit characters as delimiters. It does not rank or understand text.
+
+Q: What is TF?
+A: The number of occurrences of a term inside one document.
+
+Q: What is DF?
+A: The number of distinct documents that contain a term. A term appearing five times in one passage contributes one to DF for that passage.
+
+Q: What is a posting?
+A: A record containing a document ID and the term frequency for a particular term in that document.
+
+Q: What is an inverted index?
+A: A mapping from each term to the posting list of documents containing it.
+
+Q: Why not scan every document for each query?
+A: An inverted index gives direct access to documents that contain query terms and avoids scanning every passage's text.
+
+Q: Why store document length?
+A: BM25 uses document length relative to average document length for normalization.
+
+SEARCHING AND RANKING
+--------------------
+Q: What is a candidate document?
+A: A document retrieved because it contains at least one query term. It still needs to be scored and ranked.
+
+Q: Why use union retrieval?
+A: It retains documents containing any query term. Intersection could discard a potentially relevant passage that does not contain every query term.
+
+Q: Why do we need a ranker?
+A: Candidate retrieval finds matches, but ranking decides which matches should appear first.
+
+Q: What is IDF?
+A: A term-weighting value based on how many documents contain a term. Rarer terms generally receive higher IDF.
+
+Q: Why logarithm in IDF?
+A: It compresses the range of values so very rare terms do not receive an excessively large raw ratio weight.
+
+Q: What is TF saturation?
+A: The benefit of repeated term occurrences diminishes; the score does not grow linearly forever as TF increases.
+
+Q: What is length normalization?
+A: It adjusts the term-frequency contribution based on the document's length relative to the average document length.
+
+Q: What is BM25?
+A: A lexical ranking function combining IDF, TF saturation, and document-length normalization.
+
+Q: Is BM25 a probability?
+A: No. It is a relevance score used to order candidate documents.
+
+Q: Why use a heap?
+A: To keep only the best K candidates without sorting every candidate in full.
+
+STORAGE
+-------
+Q: What is a segment?
+A: A separately stored portion of the full index. Our segment size is 100,000 passages.
+
+Q: Why segments?
+A: To build the large index in manageable pieces, flush them to disk, and release the in-memory index before continuing.
+
+Q: Why both internal and external document IDs?
+A: Internal IDs are convenient for the index. External IDs preserve original MS MARCO IDs required by qrels evaluation.
+
+Q: What is the manifest?
+A: The root catalogue of the index. It records collection statistics and the segments with their global ID ranges.
+
+Q: Why does a posting use 8 bytes?
+A: The current fixed-width format uses a 4-byte uint32 DocID plus a 4-byte uint32 TF. It is simple and handles the required ranges. Compression is future work.
+
+EVALUATION
+----------
+Q: What are qrels?
+A: Human relevance judgments linking query IDs to relevant passage IDs.
+
+Q: What is reciprocal rank?
+A: One divided by the rank of the first relevant result for a query. If no relevant result appears in the first 10, RR@10 is zero.
+
+Q: What is MRR@10?
+A: The average reciprocal rank over evaluated queries, considering only the first 10 results for each query.
+
+Q: Does "queries with results = 100" mean all 100 queries were relevant?
+A: No. It only means all 100 returned one or more candidates. A query may still have zero reciprocal rank if none of its top 10 results is judged relevant.
+
+Q: Why compare ExternalID with qrels?
+A: Qrels contains original MS MARCO passage IDs, not our internal IDs.
+
+Q: Is our 0.187341 result the official MS MARCO MRR?
+A: No. It is a full-corpus evaluation over the first 100 judged queries selected in file order. A full judged-query evaluation has not yet been completed.
+
+PERFORMANCE
+-----------
+Q: What is latency?
+A: Time taken to answer a query.
+
+Q: What is throughput?
+A: Amount of work completed per unit time. During indexing, we measure documents per second.
+
+Q: What is QPS?
+A: Queries processed per second. Our current evaluator measures this sequentially, not under concurrent load.
+
+Q: What is P50?
+A: The median latency; approximately half of measured queries finish at or below it.
+
+Q: What is P95?
+A: The 95th-percentile latency; approximately 95% of measured queries finish at or below it.
+
+Q: What is RSS?
+A: Resident Set Size, the process memory resident in physical RAM. Maximum RSS from /usr/bin/time -v is the peak reported value.
+
+Q: What is TotalAlloc?
+A: Cumulative Go heap allocation over the process lifetime, including temporary allocations that may have been freed. It is not peak memory.
+
+
+29. FINAL MENTAL MODEL
+======================
+
+If you remember only one explanation, remember this:
+
+1. The corpus is the complete set of passages we want to search.
+2. The tokenizer turns each passage into normalized words/tokens.
+3. The indexer counts how often each term occurs in each passage (TF).
+4. The inverted index maps a term to the passages containing it and their TF.
+5. DF counts how many distinct passages contain a term.
+6. Document lengths and global statistics are stored for BM25.
+7. The index is persisted in segments so the full corpus can be indexed without holding all postings in RAM.
+8. A user query is tokenized in the same way as passage text.
+9. Posting lists retrieve candidate passages containing at least one query term.
+10. BM25 scores candidates using IDF, TF saturation, and document-length normalization.
+11. A min-heap keeps the top K candidates.
+12. The engine reads the original passage text for those final results and returns them in rank order.
+13. The evaluator compares returned external passage IDs with qrels.
+14. Reciprocal rank measures the position of the first relevant result for one query.
+15. MRR@10 averages those reciprocal ranks over the evaluated queries.
+16. Indexing throughput, index size, memory, latency, P50, P95, and QPS describe system performance, not ranking quality.
+
+The overall project in one line:
+
+    DATA -> TOKENIZE -> INDEX -> RETRIEVE -> SCORE -> TOP-K -> EVALUATE
+
+This is GoSearch V1: a learning-oriented, from-scratch lexical search engine that indexes the full MS MARCO passage corpus, ranks with BM25, and evaluates with MRR@10.
+
+END OF GOSEARCH V1 REFERENCE
