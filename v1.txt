@@ -1,0 +1,20 @@
+Milestone	What we'll implement	    Completion criteria
+V0	        Dataset reader + tokenizer	Correctly parse and tokenize      passages
+V0.1	    Inverted index	            Correct term-to-document postings
+V0.2	    Query processor	            Retrieve candidates from posting lists
+V0.3	    BM25	                    Relevant results ranked above irrelevant ones
+V0.4	    MRR evaluator	            Correct MRR@10 against dev qrels
+V0.5	    Full corpus index	        Index all 8.84M passages
+V1	        Optimization	            Measure latency, throughput and memory
+
+
+Tokenizer : 
+
+Input:
+"How does a Search Engine work? Search engines use indexes!"
+
+Output:
+["how", "does", "a", "search", "engine", "work",
+ "search", "engines", "use", "indexes"]
+
+ 

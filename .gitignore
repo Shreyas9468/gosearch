@@ -1,0 +1,16 @@
+# Compiled binaries
+/bin/
+
+# MS MARCO dataset
+/data/raw/msmarco/
+
+# Generated indexes and evaluation runs
+/data/index/
+/data/runs/
+
+# Temporary files
+*.tmp
+*.run
+
+# Go coverage
+coverage.out
