@@ -1,0 +1,114 @@
+# GoSearch V2 — Precomputed BM25 Contributions
+
+## Goal
+
+Reduce query-time BM25 work while preserving the V1 ranking results. V2 keeps the original V1 index intact and writes a separate scored index.
+
+## 1. What changed?
+
+### V1: score every posting during search
+
+```text
+Query terms
+    |
+    v
+Read posting list: [DocID | TF]
+    |
+    v
+For each posting:
+  read document length
+  calculate BM25 contribution
+  add contribution to document score
+    |
+    v
+Top-K heap -> fetch result documents
+```
+
+Each posting is 8 bytes: `uint32 DocID + uint32 TF`.
+
+### V2: calculate contributions once, during index conversion
+
+```text
+V1 segments + global collection statistics
+                  |
+                  v
+       Calculate BM25(term, document)
+                  |
+                  v
+       Write V2 posting: [DocID | Score]
+                  |
+                  v
+Query terms -> read scored postings -> sum scores
+                  |
+                  v
+             Top-K heap
+                  |
+                  v
+          Fetch result documents
+```
+
+Each V2 posting is also 8 bytes: `uint32 DocID + float32 Score`.
+The score is one term's contribution to one document, not the document's final query score. Search sums contributions from all matching query terms.
+
+## 2. Why precompute BM25?
+
+In V1, the same term-document BM25 calculation is repeated every time a query containing that term is searched. The inputs are fixed for a given index: term frequency, global document frequency, document count, document length and average document length.
+
+V2 computes that contribution once while building the scored index. Query execution then performs a score addition instead of recalculating BM25 for every matching posting.
+
+The build uses collection-wide statistics:
+
+- `N`: total number of documents from the manifest.
+- `avgDL`: total document length divided by `N`.
+- `DF(term)`: sum of the term's document frequency across all V1 segments.
+- BM25 parameters: the project's `scorer.DefaultBM25()` configuration.
+
+Global DF is important: calculating BM25 separately with segment-local DF would produce incorrect scores for a segmented index.
+
+## 3. Important implementation changes
+
+| File | Responsibility |
+|---|---|
+| `cmd/build-scored/main.go` | Reads the V1 manifest, calculates global DF, and builds the V2 index. |
+| `internal/segment/scored.go` | Converts V1 postings to scored V2 postings and publishes each segment through a temporary directory. |
+| `internal/segment/segment.go` | Supports segment versions 1 and 2; V1 reads `DocID + TF`, V2 reads `DocID + float32 Score`. |
+| `internal/search/segmented.go` | Uses query-time BM25 for V1 and stored contributions for V2; skips global-DF calculation for V2. |
+
+### Files and compatibility
+
+V2 changes only the contents of `postings.bin`:
+
+- V1: `DocID (4 bytes) | TF (4 bytes)`
+- V2: `DocID (4 bytes) | BM25 contribution (4 bytes)`
+
+The 8-byte record size is unchanged. Therefore, `terms.bin` posting offsets/counts remain valid. `docs.bin`, `doc_offsets.bin`, and `doc_lengths.bin` are copied unchanged. Segment metadata is marked `Version: 2`; the existing manifest structure is copied unchanged.
+
+The V2 builder writes to a separate output directory (`data/index/msmarco-full-v2`). V1 remains available as the baseline. Segment conversion stages files in a temporary directory and renames it into place only after the segment is complete.
+
+The reader rejects using the V1 posting decoder on a V2 segment and rejects mixed segment versions in one search engine.
+
+## 4. Memory-mapped postings
+
+The reader maps `postings.bin` read-only with `syscall.Mmap`. Posting bytes are accessed directly from the mapped range instead of issuing a `ReadAt` and allocating a temporary byte buffer for each posting-list read.
+
+The current API still decodes postings into typed Go slices (`[]index.Posting` or `[]ScoredPosting`), so this is not a zero-allocation or zero-copy query path. The mapping avoids the explicit file-read buffer/copy; the operating system manages mapped pages through its page cache.
+
+## 5. Measured results
+
+Evaluation used the same first 100 queries (`-query-limit 100`, `-k 10`) against the full V1 and V2 indexes.
+
+| Run | Mean latency | P50 | P95 | Throughput | MRR@10 |
+|---|---:|---:|---:|---:|---:|
+| V1 mmap repeat | 2.356 s | 2.154 s | 4.086 s | 0.42 q/s | 0.187341 |
+| V2 precomputed BM25 | 1.592 s | 1.409 s | 2.780 s | 0.63 q/s | 0.187341 |
+| V2 without query-time global DF | 1.452 s | 1.290 s | 2.546 s | 0.69 q/s | 0.187341 |
+
+The V2 run-file scores differ from V1 because V2 stores each contribution as `float32` rather than retaining full `float64` precision. A comparison of `(query ID, document ID, rank)` across the two 100-query run files produced no differences: all 1,000 top-10 entries had the same document and rank. MRR@10 was also unchanged.
+
+These are observed diagnostic timings, not a controlled benchmark. Cache warmth and run order can affect latency. Repeat and alternate runs under the same cache conditions before treating the speedup as a definitive measurement. The evaluation covers 100 queries, not the complete 55,578 judged-query set.
+
+## 6. Current limitations and next step
+
+V2 still traverses every posting in each matching query-term list and accumulates candidate scores. It does not yet use impact bounds or skip noncompetitive postings.
+
+Next: implement MaxScore using safe per-term upper bounds, then verify that its top-K results match exhaustive V2 before measuring how many postings it prunes and how query latency changes.

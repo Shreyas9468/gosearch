@@ -139,7 +139,12 @@ func OpenSegmentedEngine(
 			engine.Close()
 			return nil, fmt.Errorf("global document ID overflow")
 		}
-
+		if len(engine.readers) > 0 &&
+			reader.Meta.Version != engine.readers[0].Meta.Version {
+			reader.Close()
+			engine.Close()
+			return nil, fmt.Errorf("mixed segment versions are not supported")
+		}
 		engine.readers = append(engine.readers, reader)
 
 		expectedBase += uint64(info.NumDocs)
@@ -190,19 +195,25 @@ func (e *SegmentedEngine) Search(
 		return nil, nil
 	}
 
-	// 3. Calculate GLOBAL document frequency.
+	// 3. Calculate GLOBAL DF only for V1.
+	// V2 already contains precomputed BM25 contributions.
+	isV2 := len(e.readers) > 0 &&
+		e.readers[0].Meta.Version == 2
+
 	globalDF := make(map[string]uint64, len(terms))
 
-	for _, term := range terms {
-		for _, reader := range e.readers {
-			globalDF[term] += reader.DocFreq(term)
-		}
+	if !isV2 {
+		for _, term := range terms {
+			for _, reader := range e.readers {
+				globalDF[term] += reader.DocFreq(term)
+			}
 
-		if globalDF[term] > e.manifest.NumDocs {
-			return nil, fmt.Errorf(
-				"invalid global DF for term %q",
-				term,
-			)
+			if globalDF[term] > e.manifest.NumDocs {
+				return nil, fmt.Errorf(
+					"invalid global DF for term %q",
+					term,
+				)
+			}
 		}
 	}
 
@@ -213,12 +224,48 @@ func (e *SegmentedEngine) Search(
 
 		df := globalDF[term]
 
-		if df == 0 {
+		if !isV2 && df == 0 {
 			continue
 		}
 
 		for _, reader := range e.readers {
 
+			// V2: scores were precomputed at build time.
+			if reader.Meta.Version == 2 {
+
+				scored, err := reader.ScoredPostingList(term)
+				if err != nil {
+					return nil, err
+				}
+
+				for _, p := range scored {
+
+					globalID64 := reader.Meta.BaseDocID +
+						uint64(p.DocID)
+
+					if globalID64 > math.MaxUint32 {
+						return nil, fmt.Errorf("global ID overflow")
+					}
+
+					globalID := uint32(globalID64)
+
+					candidate, exists := candidates[globalID]
+					if !exists {
+						candidate = &scoredCandidate{
+							GlobalID: globalID,
+							LocalID:  p.DocID,
+							Reader:   reader,
+						}
+						candidates[globalID] = candidate
+					}
+
+					candidate.Score += float64(p.Score)
+				}
+
+				continue
+			}
+
+			// V1: compute BM25 at query time (unchanged).
 			postings, err := reader.PostingList(term)
 			if err != nil {
 				return nil, err
@@ -241,26 +288,22 @@ func (e *SegmentedEngine) Search(
 				globalID := uint32(globalID64)
 
 				candidate, exists := candidates[globalID]
-
 				if !exists {
 					candidate = &scoredCandidate{
 						GlobalID: globalID,
 						LocalID:  posting.DocID,
 						Reader:   reader,
 					}
-
 					candidates[globalID] = candidate
 				}
 
-				contribution := e.bm25.ScoreTerm(
+				candidate.Score += e.bm25.ScoreTerm(
 					uint64(posting.TF),
 					df,
 					e.manifest.NumDocs,
 					float64(docLen),
 					e.avgDocLen,
 				)
-
-				candidate.Score += contribution
 			}
 		}
 	}

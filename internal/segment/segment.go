@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"syscall"
 
 	"github.com/Shreyas9468/gosearch/internal/index"
 )
@@ -29,6 +30,11 @@ type postingRef struct {
 	Count  uint32
 }
 
+type ScoredPosting struct {
+	DocID uint32
+	Score float32
+}
+
 type termEntry struct {
 	Term   string
 	Offset uint64
@@ -41,8 +47,10 @@ type Reader struct {
 	terms map[string]postingRef
 
 	postingsFile *os.File
-	docsFile     *os.File
-	offsetsFile  *os.File
+	postingsMap  []byte
+
+	docsFile    *os.File
+	offsetsFile *os.File
 
 	docLengths []uint32
 }
@@ -453,7 +461,8 @@ func Open(dir string) (*Reader, error) {
 		return nil, err
 	}
 
-	if meta.Version != 1 || meta.NumDocs == 0 {
+	if (meta.Version != 1 && meta.Version != 2) ||
+		meta.NumDocs == 0 {
 		return nil, fmt.Errorf("unsupported or invalid segment metadata")
 	}
 
@@ -519,18 +528,49 @@ func Open(dir string) (*Reader, error) {
 		return nil, err
 	}
 
+	// Map postings.bin into virtual memory (read-only).
+	var postingsMap []byte
+
+	if postingsInfo.Size() > 0 {
+		maxInt := uint64(^uint(0) >> 1)
+
+		if uint64(postingsInfo.Size()) > maxInt {
+			postingsFile.Close()
+			return nil, fmt.Errorf("postings file too large to map")
+		}
+
+		postingsMap, err = syscall.Mmap(
+			int(postingsFile.Fd()),
+			0,
+			int(postingsInfo.Size()),
+			syscall.PROT_READ,
+			syscall.MAP_SHARED,
+		)
+
+		if err != nil {
+			postingsFile.Close()
+			return nil, fmt.Errorf("map postings file: %w", err)
+		}
+	}
+
 	docsFile, err := os.Open(
 		filepath.Join(dir, "docs.bin"),
 	)
 	if err != nil {
-		postingsFile.Close()
+		if len(postingsMap) > 0 {
+			_ = syscall.Munmap(postingsMap)
+		}
+		_ = postingsFile.Close()
 		return nil, err
 	}
 
 	offsetsFile, err := os.Open(offsetsPath)
 	if err != nil {
-		postingsFile.Close()
-		docsFile.Close()
+		if len(postingsMap) > 0 {
+			_ = syscall.Munmap(postingsMap)
+		}
+		_ = postingsFile.Close()
+		_ = docsFile.Close()
 		return nil, err
 	}
 
@@ -538,6 +578,7 @@ func Open(dir string) (*Reader, error) {
 		Meta:         meta,
 		terms:        terms,
 		postingsFile: postingsFile,
+		postingsMap:  postingsMap,
 		docsFile:     docsFile,
 		offsetsFile:  offsetsFile,
 		docLengths:   docLengths,
@@ -660,6 +701,13 @@ func (r *Reader) PostingList(
 	term string,
 ) ([]index.Posting, error) {
 
+	if r.Meta.Version != 1 {
+		return nil, fmt.Errorf(
+			"PostingList cannot read scored segment version %d",
+			r.Meta.Version,
+		)
+	}
+
 	ref, exists := r.terms[term]
 
 	if !exists {
@@ -673,20 +721,18 @@ func (r *Reader) PostingList(
 		return nil, fmt.Errorf("posting list too large")
 	}
 
-	data := make([]byte, int(size))
+	// Access the required posting range directly from mapped memory.
+	mappedSize := uint64(len(r.postingsMap))
 
-	n, err := r.postingsFile.ReadAt(
-		data,
-		int64(ref.Offset),
-	)
-
-	if err != nil && err != io.EOF {
-		return nil, err
+	if ref.Offset > mappedSize ||
+		size > mappedSize-ref.Offset {
+		return nil, fmt.Errorf("posting range outside mapped file")
 	}
 
-	if n != len(data) {
-		return nil, io.ErrUnexpectedEOF
-	}
+	start := int(ref.Offset)
+	end := start + int(size)
+
+	data := r.postingsMap[start:end]
 
 	postings := make([]index.Posting, ref.Count)
 
@@ -713,6 +759,71 @@ func (r *Reader) PostingList(
 		postings[i] = index.Posting{
 			DocID: docID,
 			TF:    tf,
+		}
+	}
+
+	return postings, nil
+}
+
+// ScoredPostingList reads precomputed BM25 contributions.
+func (r *Reader) ScoredPostingList(
+	term string,
+) ([]ScoredPosting, error) {
+
+	if r.Meta.Version != 2 {
+		return nil, fmt.Errorf(
+			"ScoredPostingList requires segment version 2",
+		)
+	}
+
+	ref, exists := r.terms[term]
+	if !exists {
+		return nil, nil
+	}
+
+	size := uint64(ref.Count) * 8
+	mappedSize := uint64(len(r.postingsMap))
+
+	if ref.Offset > mappedSize ||
+		size > mappedSize-ref.Offset {
+		return nil, fmt.Errorf(
+			"posting range outside mapped file",
+		)
+	}
+
+	start := int(ref.Offset)
+	data := r.postingsMap[start : start+int(size)]
+
+	postings := make([]ScoredPosting, ref.Count)
+
+	for i := range postings {
+
+		pos := i * 8
+
+		docID := binary.LittleEndian.Uint32(
+			data[pos : pos+4],
+		)
+
+		scoreBits := binary.LittleEndian.Uint32(
+			data[pos+4 : pos+8],
+		)
+
+		score := math.Float32frombits(scoreBits)
+
+		if docID >= r.Meta.NumDocs ||
+			math.IsNaN(float64(score)) ||
+			math.IsInf(float64(score), 0) ||
+			score < 0 {
+			return nil, fmt.Errorf("corrupt scored posting")
+		}
+
+		if i > 0 && docID <= postings[i-1].DocID {
+			return nil, fmt.Errorf("unsorted posting list")
+		}
+
+		postings[i] = ScoredPosting{
+			DocID: docID,
+			Score: score,
 		}
 	}
 
@@ -806,8 +917,16 @@ func (r *Reader) DocLength(localID uint32) (uint32, error) {
 }
 
 func (r *Reader) Close() error {
-
 	var firstErr error
+
+	// Release the memory mapping first.
+	if len(r.postingsMap) > 0 {
+		if err := syscall.Munmap(r.postingsMap); err != nil {
+			firstErr = err
+		} else {
+			r.postingsMap = nil
+		}
+	}
 
 	files := []*os.File{
 		r.postingsFile,
@@ -838,4 +957,18 @@ func (r *Reader) DocFreq(term string) uint64 {
 	}
 
 	return uint64(ref.Count)
+}
+
+// Terms returns all terms in sorted order.
+func (r *Reader) Terms() []string {
+
+	terms := make([]string, 0, len(r.terms))
+
+	for term := range r.terms {
+		terms = append(terms, term)
+	}
+
+	sort.Strings(terms)
+
+	return terms
 }
