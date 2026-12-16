@@ -54,8 +54,16 @@ func main() {
 		"data/runs/msmarco-dev.run",
 		"Output TREC run file",
 	)
+	algorithm := flag.String(
+		"algorithm",
+		"exhaustive",
+		"Search algorithm: exhaustive or maxscore",
+	)
 
 	flag.Parse()
+	if *algorithm != "exhaustive" && *algorithm != "maxscore" {
+		log.Fatal("algorithm must be exhaustive or maxscore")
+	}
 
 	if *k <= 0 || *queryLimit < 0 {
 		log.Fatal("k must be positive and query-limit non-negative")
@@ -93,6 +101,8 @@ func main() {
 	resultsFound := 0
 	processed := 0
 
+	var totalMaxScoreStats search.MaxScoreStats
+
 	// Optional TREC run output.
 	var outputFile *os.File
 	var outputWriter *bufio.Writer
@@ -128,7 +138,27 @@ func main() {
 
 		start := time.Now()
 
-		results, err := engine.Search(query.Text, *k)
+		var results []search.Result
+		var queryStats search.MaxScoreStats
+
+		if *algorithm == "maxscore" {
+			results, queryStats, err = engine.SearchMaxScore(
+				query.Text,
+				*k,
+			)
+
+			totalMaxScoreStats.CandidatesEvaluated +=
+				queryStats.CandidatesEvaluated
+
+			totalMaxScoreStats.PostingsScored +=
+				queryStats.PostingsScored
+
+			totalMaxScoreStats.PostingsSkipped +=
+				queryStats.PostingsSkipped
+
+		} else {
+			results, err = engine.Search(query.Text, *k)
+		}
 
 		elapsed := time.Since(start)
 
@@ -165,11 +195,12 @@ func main() {
 			if outputWriter != nil {
 				_, err := fmt.Fprintf(
 					outputWriter,
-					"%s Q0 %s %d %.8f gosearch-v1\n",
+					"%s Q0 %s %d %.8f gosearch-%s\n",
 					query.QID,
 					pid,
 					rank+1,
 					result.Score,
+					*algorithm,
 				)
 
 				if err != nil {
@@ -228,6 +259,24 @@ func main() {
 	fmt.Println("========== GoSearch Evaluation Report ==========")
 
 	fmt.Printf("Index:                  %s\n", *indexDir)
+	fmt.Printf("Algorithm:              %s\n", *algorithm)
+
+	if *algorithm == "maxscore" {
+		fmt.Printf(
+			"Candidates evaluated:   %d\n",
+			totalMaxScoreStats.CandidatesEvaluated,
+		)
+
+		fmt.Printf(
+			"Postings scored:        %d\n",
+			totalMaxScoreStats.PostingsScored,
+		)
+
+		fmt.Printf(
+			"Postings skipped:       %d\n",
+			totalMaxScoreStats.PostingsSkipped,
+		)
+	}
 	fmt.Printf("Queries in dev file:    %d\n", len(queries))
 	fmt.Printf("Judged queries loaded:  %d\n", len(qrels))
 	fmt.Printf("Queries evaluated:      %d\n", processed)

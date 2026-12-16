@@ -1,0 +1,211 @@
+# GoSearch V3 — MaxScore Retrieval
+
+## Objective
+
+V2 introduced precomputed BM25 contributions.
+V3 improves query execution using MaxScore and galloping search.
+
+The objective is to reduce the number of postings scored while
+preserving the Top-K ranking produced by exhaustive V2.
+
+## 1. Architecture
+
+### V2 — Exhaustive retrieval
+
+Query
+  |
+Tokenization
+  |
+Posting lists
+  |
+Read and score matching postings
+  |
+Accumulate document scores
+  |
+Top-K heap
+  |
+Results
+
+### V3 — MaxScore retrieval
+
+Query
+  |
+Tokenization
+  |
+Global term cursors
+  |
+Term upper bounds
+  |
+MaxScore pivot selection
+  |
+Essential / non-essential terms
+  |
+Pruning and selective scoring
+  |
+Top-K heap
+  |
+Results
+
+## 2. Why MaxScore?
+
+Exhaustive search processes every posting associated with
+the query terms.
+
+However, some documents cannot possibly reach the current
+Top-K threshold, even when all remaining term contributions
+are added.
+
+MaxScore uses an upper bound for each term to identify
+such documents and avoid unnecessary scoring.
+
+Term upper bound:
+
+U(t) = maximum BM25 contribution of term t across documents.
+
+Current threshold:
+
+theta = score of the lowest-ranked document in the Top-K heap.
+
+A candidate can be pruned when its maximum possible score
+cannot reach theta.
+
+Pruning is conservative: equality is not pruned, preserving
+tie-breaking correctness.
+
+## 3. Essential and non-essential terms
+
+Terms are sorted by increasing upper bound.
+
+Their upper bounds are accumulated until their sum reaches
+the current Top-K threshold.
+
+Terms before the pivot are non-essential.
+Terms from the pivot onward are essential.
+
+The algorithm uses essential lists to identify candidate
+documents and checks non-essential lists only when needed.
+
+## 4. Galloping search
+
+Posting lists are sorted by document ID.
+
+A cursor must advance to a target document efficiently.
+
+V3 uses galloping search:
+
+1. Start at the current cursor position.
+2. Jump exponentially: 1, 2, 4, 8, 16...
+3. Stop when the target is crossed.
+4. Binary-search the discovered range.
+
+This avoids searching the entire remaining posting list.
+
+## 5. Important implementation changes
+
+| File | Responsibility |
+|---|---|
+| internal/segment/segment.go | Scored posting cursor, MaxScore and galloping advance |
+| internal/segment/cursor_test.go | Cursor and galloping tests |
+| internal/segment/maxscores.go | Binary upper-bound file format |
+| internal/segment/maxscores_test.go | Upper-bound serialization tests |
+| cmd/build-maxscores/main.go | Builds global term upper bounds |
+| internal/search/segmented.go | Loads global upper bounds |
+| internal/search/maxscore.go | Global cursors and MaxScore algorithm |
+| internal/search/maxscore_test.go | Compares MaxScore against exhaustive V2 |
+| cmd/evaluate/main.go | Selects exhaustive or MaxScore evaluation |
+
+## 6. V3 index metadata
+
+The V2 index is reused. No duplicate segment data is created.
+
+msmarco-full-v2/
+|
+|-- manifest.json
+|-- max_scores.bin
+|
+|-- segment_000000/
+|-- segment_000001/
+|-- ...
+|-- segment_000088/
+
+max_scores.bin contains:
+- Magic: GOSMAX01
+- Number of terms
+- Sorted term entries
+- Float32 upper bound per term
+
+The file contains 1,592,535 unique term upper bounds
+and occupies approximately 25 MB.
+
+## 7. Before and after
+
+V2:
+- Reads all matching posting lists.
+- Accumulates BM25 contributions for matching documents.
+- Uses a Top-K heap after exhaustive scoring.
+
+V3:
+- Uses global posting cursors.
+- Uses galloping search to advance cursors.
+- Uses upper bounds to select essential terms.
+- Prunes postings that cannot affect Top-K.
+- Maintains the same result ordering in the measured evaluation.
+
+## 8. Benchmark results
+
+Dataset:
+MS MARCO full corpus, 8,841,823 documents.
+
+Evaluation:
+100 judged queries, Top-10 results.
+
+| Metric | V2 Exhaustive | V3 MaxScore |
+|---|---:|---:|
+| MRR@10 | 0.187341 | 0.187341 |
+| Mean latency | 1.879 s | 23.34 ms |
+| P50 latency | 1.702 s | 15.39 ms |
+| P95 latency | 3.372 s | 65.12 ms |
+| Throughput | 0.53 q/s | 42.85 q/s |
+
+Observed V3 search work across 100 queries:
+
+- Candidates evaluated: 9,417,651
+- Postings scored: 19,963,268
+- Postings skipped: 842,615,237
+
+Observed mean latency was approximately 80.5 times lower
+than the exhaustive run.
+
+The V2 and V3 run files had identical query-document-rank
+entries across all 1,000 results.
+
+Note: This is a 100-query diagnostic benchmark, not the
+complete 55,578 judged-query evaluation. Timing is a
+measurement from this machine and run sequence, not a
+universal performance guarantee.
+
+## 9. Important correctness considerations
+
+- Global term upper bounds must cover every segment.
+- Upper bounds must never underestimate actual contributions.
+- Floating-point accumulation can produce small score differences.
+- Equal-score candidates must retain deterministic document-ID
+  tie-breaking.
+- Pruning must not discard candidates that could tie or beat
+  the current Top-K threshold.
+
+## 10. Version milestones
+
+V1:
+Inverted index, BM25, segmented storage, evaluation and mmap.
+
+V2:
+Precomputed BM25 contributions stored in postings.
+
+V3:
+Global term upper bounds, posting cursors, galloping search
+and MaxScore pruning.
+
+Next:
+Further query execution optimizations and larger-scale
+evaluation.

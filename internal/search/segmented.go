@@ -17,6 +17,7 @@ import (
 type SegmentedEngine struct {
 	manifest  segment.Manifest
 	readers   []*segment.Reader
+	maxScores map[string]float32
 	bm25      scorer.BM25
 	avgDocLen float64
 }
@@ -91,12 +92,18 @@ func OpenSegmentedEngine(
 	if manifest.Version != 1 {
 		return nil, fmt.Errorf("unsupported manifest version")
 	}
+	maxScoresPath := filepath.Join(root, "max_scores.bin")
 
-	engine := &SegmentedEngine{
-		manifest: manifest,
-		bm25:     bm25,
+	maxScores, err := segment.ReadMaxScores(maxScoresPath)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("load max scores: %w", err)
 	}
 
+	engine := &SegmentedEngine{
+		manifest:  manifest,
+		bm25:      bm25,
+		maxScores: maxScores,
+	}
 	var expectedBase uint64
 	var totalDocLen uint64
 

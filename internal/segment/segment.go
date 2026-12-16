@@ -34,6 +34,12 @@ type ScoredPosting struct {
 	DocID uint32
 	Score float32
 }
+type ScoredPostingCursor struct {
+	data    []byte
+	count   uint32
+	pos     uint32
+	numDocs uint32
+}
 
 type termEntry struct {
 	Term   string
@@ -828,6 +834,227 @@ func (r *Reader) ScoredPostingList(
 	}
 
 	return postings, nil
+}
+
+// NewScoredPostingCursor creates a cursor without decoding
+// the complete posting list into a Go slice.
+func (r *Reader) NewScoredPostingCursor(
+	term string,
+) (*ScoredPostingCursor, error) {
+
+	if r.Meta.Version != 2 {
+		return nil, fmt.Errorf("cursor requires V2 segment")
+	}
+
+	ref, exists := r.terms[term]
+
+	if !exists {
+		return &ScoredPostingCursor{
+			numDocs: r.Meta.NumDocs,
+		}, nil
+	}
+
+	size := uint64(ref.Count) * 8
+	mappedSize := uint64(len(r.postingsMap))
+
+	if ref.Offset > mappedSize ||
+		size > mappedSize-ref.Offset {
+		return nil, fmt.Errorf("posting range outside mapped file")
+	}
+
+	start := int(ref.Offset)
+	end := start + int(size)
+
+	return &ScoredPostingCursor{
+		data:    r.postingsMap[start:end],
+		count:   ref.Count,
+		numDocs: r.Meta.NumDocs,
+	}, nil
+}
+
+// Current returns the posting at the current cursor position.
+func (c *ScoredPostingCursor) Current() (
+	ScoredPosting,
+	bool,
+	error,
+) {
+	if c == nil || c.pos >= c.count {
+		return ScoredPosting{}, false, nil
+	}
+
+	pos := int(c.pos) * 8
+
+	docID := binary.LittleEndian.Uint32(
+		c.data[pos : pos+4],
+	)
+
+	bits := binary.LittleEndian.Uint32(
+		c.data[pos+4 : pos+8],
+	)
+
+	score := math.Float32frombits(bits)
+
+	if docID >= c.numDocs ||
+		math.IsNaN(float64(score)) ||
+		math.IsInf(float64(score), 0) ||
+		score < 0 {
+		return ScoredPosting{}, false,
+			fmt.Errorf("corrupt scored posting")
+	}
+
+	return ScoredPosting{
+		DocID: docID,
+		Score: score,
+	}, true, nil
+}
+
+// Next moves to the following posting.
+func (c *ScoredPostingCursor) Next() {
+	if c != nil && c.pos < c.count {
+		c.pos++
+	}
+}
+
+// Advance uses binary search to seek to the first
+// posting whose DocID is >= target.
+// Advance uses galloping search followed by binary search.
+//
+// First, it jumps exponentially through the posting list.
+// Once it crosses the target, binary search finds the
+// first document whose ID is >= target.
+func (c *ScoredPostingCursor) Advance(target uint32) uint32 {
+	if c == nil || c.pos >= c.count {
+		return 0
+	}
+
+	originalPos := c.pos
+
+	docIDAt := func(pos uint64) uint32 {
+		offset := int(pos) * 8
+		return binary.LittleEndian.Uint32(
+			c.data[offset : offset+4],
+		)
+	}
+
+	start := uint64(c.pos)
+
+	if docIDAt(start) >= target {
+		return 0
+	}
+
+	count := uint64(c.count)
+	step := uint64(1)
+	left := start + 1
+	right := count
+
+	// Galloping phase.
+	for start+step < count {
+		probe := start + step
+
+		if docIDAt(probe) >= target {
+			right = probe + 1
+			break
+		}
+
+		left = probe + 1
+		step *= 2
+	}
+
+	// Binary search phase.
+	lo, hi := left, right
+
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+
+		if docIDAt(mid) < target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+
+	c.pos = uint32(lo)
+
+	return c.pos - originalPos
+}
+
+// Remaining returns the number of unread postings.
+func (c *ScoredPostingCursor) Remaining() uint32 {
+	if c == nil || c.pos >= c.count {
+		return 0
+	}
+
+	return c.count - c.pos
+}
+
+// MaxScore returns a conservative upper bound for
+// the BM25 contribution of a term in this segment.
+func (r *Reader) MaxScore(term string) (float32, error) {
+
+	if r.Meta.Version != 2 {
+		return 0, fmt.Errorf("MaxScore requires V2 segment")
+	}
+
+	ref, exists := r.terms[term]
+	if !exists {
+		return 0, nil
+	}
+
+	size := uint64(ref.Count) * 8
+	mappedSize := uint64(len(r.postingsMap))
+
+	if ref.Offset > mappedSize ||
+		size > mappedSize-ref.Offset {
+		return 0, fmt.Errorf("posting range outside mapped file")
+	}
+
+	start := int(ref.Offset)
+	data := r.postingsMap[start : start+int(size)]
+
+	var maxScore float32
+	var previousID uint32
+
+	for i := uint32(0); i < ref.Count; i++ {
+
+		pos := int(i) * 8
+
+		docID := binary.LittleEndian.Uint32(
+			data[pos : pos+4],
+		)
+
+		bits := binary.LittleEndian.Uint32(
+			data[pos+4 : pos+8],
+		)
+
+		score := math.Float32frombits(bits)
+
+		if docID >= r.Meta.NumDocs ||
+			math.IsNaN(float64(score)) ||
+			math.IsInf(float64(score), 0) ||
+			score < 0 {
+			return 0, fmt.Errorf("corrupt scored posting")
+		}
+
+		if i > 0 && docID <= previousID {
+			return 0, fmt.Errorf("unsorted posting list")
+		}
+
+		if score > maxScore {
+			maxScore = score
+		}
+
+		previousID = docID
+	}
+
+	// Round upward so the returned value remains a safe bound.
+	if maxScore > 0 {
+		maxScore = math.Nextafter32(
+			maxScore,
+			float32(math.Inf(1)),
+		)
+	}
+
+	return maxScore, nil
 }
 
 // GetDocument retrieves the original passage using its local ID.
